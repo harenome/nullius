@@ -291,7 +291,7 @@ class EndedByTest(unittest.TestCase):
         self.assertEqual(trial.ended_by, "[REDACTED]")
         job = parse.Job("j", trial.dir, "model", "example", 1, None, None, [trial])
         ws = workspace.Workspace("test", "Test", [], "", "", os.path.join(trial.dir, "workspace"))
-        os.mkdir(ws.dir)
+        os.mkdir(ws.dir); workspace.save(ws)                # a write needs its record (_publish)
         path = os.path.join(ws.jobs_dir, "cached.json")
         workspace._write_cache(ws, path, "sig", "head", job)
         with open(path) as handle:

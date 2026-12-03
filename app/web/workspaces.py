@@ -148,7 +148,8 @@ def workspace_rename():
     label = (request.form.get("label") or "").strip()
     is_open = open_ws is not None and open_ws.name == name
     back = url_for("workspaces_page", view=request.form.get("view") or None)   # the view it was renamed from
-    ws = open_ws if is_open else workspace.load(shared.WS_HOME, name)
+    # a handle of its own: a request reading the open one meanwhile writes only where it found it
+    ws = replace(open_ws) if is_open else workspace.load(shared.WS_HOME, name)
     if ws is None:
         flash(Markup(f'No workspace called <span class="mono">{escape(name)}</span>.'), "error")
     elif label:

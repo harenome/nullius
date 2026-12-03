@@ -1040,6 +1040,26 @@ class WorkspaceDelete(unittest.TestCase):
         self.assertEqual(again.name, self.ws.name)
         self.assertIn(str(runs / "smoke" / "jobs"), again.roots)
 
+    def test_a_read_of_the_open_workspace_during_its_rename_fills_no_new_one_under_its_name(self):
+        from tests.test_workspace import _job_dir
+        _job_dir(str(self.tmp / "jobs"))
+        web.shared.open_workspace(self.ws)
+        name, parsed, go, parse_job = self.ws.name, threading.Event(), threading.Event(), parse.parse_job
+
+        def held_up(*args, **kwargs):                                     # GET /runs, between its parse and its cache write
+            job = parse_job(*args, **kwargs)
+            parsed.set(); go.wait(5)
+            return job
+        with patch.object(parse, "parse_job", side_effect=held_up):
+            reader = threading.Thread(target=lambda: web.app.test_client().get("/runs").close()); reader.start()
+            self.assertTrue(parsed.wait(5))
+            r = self.client.post("/workspaces/rename", data={"name": name, "label": "moved", "csrf": self.csrf},
+                                 headers={"Origin": "http://localhost"}); r.close()
+            new = workspace.create(str(self.tmp / "ws"), [], label=name, exact=True)
+            workspace.store_counts(new, "k", {"runs": 0, "checks": 0})       # as the Workspaces page does: its jobs/ there
+            go.set(); reader.join(5)
+        self.assertEqual((workspace.job_index(new), new.n_cached), ({}, 0))
+
     def test_rename_renames_the_open_workspace_and_its_name(self):
         from nullius import workspace
         web.shared.open_workspace(self.ws)

@@ -35,11 +35,12 @@ def write_whole(path, data, mode=None) -> None:
 
 
 @contextlib.contextmanager
-def locked(path):
-    """One holder of ``path`` at a time, across processes. The file holds nothing."""
+def locked(path, shared=False):
+    """One holder of ``path`` at a time, across processes; ``shared``: any number of shared
+    holders at once, and none while another holds it alone. The file holds nothing."""
     import fcntl                                      # POSIX only: imported where the lock is taken
     with open(path, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        fcntl.flock(f, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         try:
             yield
         finally:

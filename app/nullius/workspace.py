@@ -47,7 +47,7 @@ import random
 import re
 import threading
 import uuid
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from typing import Callable
 
@@ -171,6 +171,12 @@ def _write(ws: Workspace, keys) -> None:
 
 def _locked(ws: Workspace):
     return ondisk.locked(os.path.join(ws.dir, "workspace.json.lock"))
+
+
+def _home_locked(home_dir: str, shared: bool = False):
+    """The workspaces' own lock, outside every workspace's folder: a rename or delete holds it
+    alone, a write into a workspace's ``jobs/`` shares it (``_publish``)."""
+    return ondisk.locked(os.path.join(home_dir, ".workspaces.lock"), shared)
 
 
 def _folder(ws_dir: str) -> tuple:
@@ -400,7 +406,7 @@ def rename(home_dir: str, ws: Workspace, label: str) -> Workspace:
     if not label or not os.path.isdir(ws.dir):
         return ws
     name, moved = slug(label), {}
-    with _locked(ws):                                  # the lock moves with the folder
+    with _home_locked(home_dir), _locked(ws):          # the folder's lock moves with it
         now = _still(ws, load(home_dir, ws.name))
         if now is None:
             return ws
@@ -441,7 +447,7 @@ def _drop_moved(ws: Workspace, moved: dict) -> None:
     def drop(index):
         for d in {*old, *(d for d in index if _under(d, moved.values()))}:
             _drop(ws, index, d)
-    _update_index(ws, drop)
+    _update_index(ws, drop, held=True)
 
 
 def touch(ws: Workspace) -> None:
@@ -465,7 +471,10 @@ def delete(home_dir: str, name: str) -> bool:
         return False
     from nullius.judge import store
     _keep_judgements(ws)
-    shutil.rmtree(ws.dir, ignore_errors=True)
+    with _home_locked(home_dir):                       # after the writes under way (_publish)
+        shutil.rmtree(ws.dir, ignore_errors=True)
+    if os.path.lexists(ws.dir):
+        raise ValueError(f"The workspace {name} could not be removed completely. Check its folder's permissions.")
     store.unmark(ws.dir)
     return True
 
@@ -578,6 +587,11 @@ def _under(job_dir: str, roots) -> bool:
 def _drop(ws: Workspace, index: dict, job_dir: str, keep=()) -> None:
     """*job_dir*'s entry in *index* and its parsed job, unless its cache file is one of *keep*."""
     index.pop(job_dir, None)
+    _unparse(ws, job_dir, keep)
+
+
+def _unparse(ws: Workspace, job_dir: str, keep=()) -> None:
+    """*job_dir*'s parsed job, on disk and in this process, unless its cache file is one of *keep*."""
     path = _cache_file(ws, job_dir)
     if path in keep:
         return
@@ -805,29 +819,50 @@ def _holds(ws: Workspace) -> Callable | None:
     return lambda job_dir: _under(job_dir, kept)
 
 
-def _update_index(ws: Workspace, change: Callable) -> None:
+def _update_index(ws: Workspace, change: Callable, *, held: bool = False) -> None:
     """``change`` made in place to the index as the file holds it, under its lock: of two
     writers at once, each reads what the other wrote, so neither change is lost. Nothing
-    once the workspace's folder is gone, renamed or deleted: no writer that began before
-    makes its old folder again."""
-    if not _jobs_folder(ws):
-        return
-    try:
+    written but to *ws*'s own folder (``_publish``); *held*: the caller holds the workspaces' lock."""
+    ws = replace(ws)                            # its folder as found here, whatever the caller's handle becomes
+
+    def update():
         with ondisk.locked(_index_path(ws) + ".lock"):
             index = job_index(ws)
             before = dict(index)
             change(index)
             if index != before:
                 _write_index(ws, index)
-    except FileNotFoundError:                   # its folder moved away meanwhile
-        pass
+    if not held:
+        _publish(ws, ws.dir, update)
+    elif _jobs_folder(ws.jobs_dir):
+        update()
 
 
-def _jobs_folder(ws: Workspace) -> bool:
-    """*ws*'s ``jobs/`` there, made in its folder when need be. False once that folder is
-    gone, renamed or deleted: no writer that began before makes it again."""
+def _publish(ws: Workspace, folder: str, write: Callable) -> bool:
+    """``write()`` made in *folder*, where the caller found *ws*, while it still holds *ws*:
+    its ``jobs/`` made when need be, under the workspaces' lock, shared, which a rename or
+    delete holds alone. False, nothing written, once *folder* holds no workspace or another
+    made under its name since (``_still``), or when that lock cannot be taken: what is
+    written here is only a cache."""
+    home_dir = os.path.dirname(folder)
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(_home_locked(home_dir, shared=True))
+        except OSError:                         # no home, or not ours to write
+            return False
+        try:
+            now = load(home_dir, os.path.basename(folder))
+        except (TypeError, ValueError):
+            now = None
+        if _still(ws, now) is None or not _jobs_folder(os.path.join(folder, "jobs")):
+            return False
+        write()
+    return True
+
+
+def _jobs_folder(jobs_dir: str) -> bool:
     try:
-        os.mkdir(ws.jobs_dir)
+        os.mkdir(jobs_dir)
     except FileExistsError:
         pass
     except FileNotFoundError:
@@ -864,20 +899,19 @@ def stored_counts(ws: Workspace, key) -> dict | None:
 
 def store_counts(ws: Workspace, key, counts: dict | None) -> None:
     """*counts* of *ws* kept beside its job caches under *key*; None removes them. Nothing
-    kept once *ws*'s folder is gone, renamed or deleted (``_write_cache``)."""
-    path = os.path.join(ws.jobs_dir, "counts.json")
-    if counts is None:
+    written once that folder is not *ws*'s own (``_publish``)."""
+    folder = ws.dir
+    path = os.path.join(folder, "jobs", "counts.json")
+
+    def write():
+        if counts is not None:
+            ondisk.write_whole(path, json.dumps({"version": COUNTS_VERSION, "key": _key_digest(key), "counts": counts}))
+            return
         try:
             os.remove(path)
         except OSError:
             pass
-        return
-    if not _jobs_folder(ws):
-        return
-    try:
-        ondisk.write_whole(path, json.dumps({"version": COUNTS_VERSION, "key": _key_digest(key), "counts": counts}))
-    except FileNotFoundError:                   # its folder moved away meanwhile
-        pass
+    _publish(ws, folder, write)
 
 
 # Jobs already decoded in this process, by cache file: (signature, Job, trial
@@ -913,10 +947,8 @@ def _cached_as(path: str, sig: str | None) -> bool:
 
 
 def _write_cache(ws: Workspace, path: str, sig: str, head: str, job: parse.Job) -> bool:
-    """*job*'s parse kept in *ws*'s ``jobs/``. False, nothing written, once *ws*'s folder is
-    gone, renamed or deleted: no parse that began before makes its old folder again."""
-    if not _jobs_folder(ws):
-        return False
+    """*job*'s parse kept in *ws*'s ``jobs/``. False, nothing written, once that folder is
+    not *ws*'s own (``_publish``)."""
     body = {n: getattr(job, n) for n in _JOB_FIELDS if n != "trials"}
     dumps = lambda obj: json.dumps(obj, default=_encode, ensure_ascii=False)     # the C encoder; json.dump's is Python
 
@@ -927,11 +959,7 @@ def _write_cache(ws: Workspace, path: str, sig: str, head: str, job: parse.Job) 
         for i, t in enumerate(job.trials):
             fh.write(("," if i else "") + dumps(_trial_to_dict(t)))
         fh.write("]}}")
-    try:
-        ondisk.write_whole(path, write)
-    except FileNotFoundError:                   # its folder moved away meanwhile
-        return False
-    return True
+    return _publish(ws, os.path.dirname(os.path.dirname(path)), lambda: ondisk.write_whole(path, write))
 
 
 def load_job(ws: Workspace, job_dir: str, index: dict | None = None, runs: Callable | None = None) -> tuple:
@@ -1013,29 +1041,36 @@ def load_jobs(ws: Workspace, roots, runs: Callable | None = None) -> list:
     found = set(dirs)
     # one under a root that cannot be read (unmounted) stays: whether it is gone is unknown
     gone = [d for d in index if d not in found and (_under(d, roots) or not os.path.isdir(d) and os.path.isdir(os.path.dirname(d)))]
+    keep = {_cache_file(ws, d) for d in dirs}          # the same folder found by another path
+    for d in gone:
+        index.pop(d, None)
     if gone:
-        keep = {_cache_file(ws, d) for d in dirs}      # the same folder found by another path
-        for d in gone:
-            _drop(ws, index, d, keep)
         store_counts(ws, None, None)
+
+    def merge(now):
+        _merge_index(ws, now, before, index)
+        for d in gone:                                  # their parses too, only while the folder is still ws's
+            _unparse(ws, d, keep)
     if index != before:
-        _update_index(ws, lambda now: _merge_index(ws, now, before, index))
+        _update_index(ws, merge)
     return parse.split_agents(jobs)
 
 
 def clear_cache(ws: Workspace) -> int:
     """Drop every cached parse (the index too), this process's decoded jobs
-    included. Returns how many jobs."""
-    with _DECODED_LOCK:
-        for path in [p for p in _DECODED if os.path.dirname(p) == ws.jobs_dir]:
-            del _DECODED[path]
-    if not os.path.isdir(ws.jobs_dir):
-        return 0
-    with ondisk.locked(_index_path(ws) + ".lock"):     # no index writer puts back what goes here
-        names = [n for n in os.listdir(ws.jobs_dir) if n.endswith(".json")]
-        for n in names:
-            try:
-                os.remove(os.path.join(ws.jobs_dir, n))
-            except OSError:
-                pass
+    included, while *ws*'s folder is its own (``_publish``). Returns how many jobs."""
+    ws, names = replace(ws), []
+
+    def clear():
+        with ondisk.locked(_index_path(ws) + ".lock"):     # no index writer puts back what goes here
+            with _DECODED_LOCK:
+                for path in [p for p in _DECODED if os.path.dirname(p) == ws.jobs_dir]:
+                    del _DECODED[path]
+            names.extend(n for n in os.listdir(ws.jobs_dir) if n.endswith(".json"))
+            for n in names:
+                try:
+                    os.remove(os.path.join(ws.jobs_dir, n))
+                except OSError:
+                    pass
+    _publish(ws, ws.dir, clear)
     return len([n for n in names if n not in _NOT_JOBS])

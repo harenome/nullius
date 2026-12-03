@@ -6,6 +6,7 @@ again, and a schema bump throws every entry away.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import random
@@ -230,11 +231,12 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(workspace.load(self.home, "a").opened, "2999-01-01T00:00:00+00:00")
         workspace.rename(self.home, a, "b")
         workspace.close(old); workspace.touch(other)                       # the folder it knew is gone: not made again
-        self.assertEqual(os.listdir(self.home), ["b"])
+        listed = lambda: sorted(n for n in os.listdir(self.home) if not n.startswith("."))     # the workspaces' lock aside
+        self.assertEqual(listed(), ["b"])
         workspace.create(self.home, ["/r/new"], label="a")                 # another, under the name it knew
         workspace.close(old); workspace.add_roots(other, ["/r/old"]); workspace.rename(self.home, old, "c")
         new = workspace.load(self.home, "a")
-        self.assertEqual((new.closed, new.roots, sorted(os.listdir(self.home))), (False, ["/r/new"], ["a", "b"]))
+        self.assertEqual((new.closed, new.roots, listed()), (False, ["/r/new"], ["a", "b"]))
         workspace.delete(self.home, "a")
         with patch.object(workspace, "_folder", return_value=new.folder), patch.object(workspace, "_now", return_value=new.created):
             workspace.create(self.home, [], label="a")                     # made again in the same second, on the same inode
@@ -851,6 +853,119 @@ class Cache(unittest.TestCase):
         self.assertEqual((len(job.trials), from_cache), (2, False))
         self.assertFalse(os.path.exists(self.ws.dir))
         self.assertIsNone(workspace.load(self.home, self.ws.name, strict=True))     # the old name is free for a launch
+
+    def _made_again(self, roots):
+        """*self.ws* renamed by another request, and a new workspace made under its old name."""
+        workspace.rename(self.home, workspace.load(self.home, self.ws.name), "moved")
+        return workspace.create(self.home, roots, label=self.ws.name, exact=True)
+
+    def test_a_late_index_write_never_reaches_a_workspace_made_under_the_old_name(self):
+        other = tempfile.mkdtemp(); new_job = _job_dir(other, "new-job")
+        inside, go, write, made = threading.Event(), threading.Event(), workspace._write_index, []
+
+        def held_up(ws, index):                                           # after the merge, under the index lock
+            if not inside.is_set():
+                inside.set(); go.wait(5)
+            write(ws, index)
+
+        def replaced():
+            made.append(self._made_again([other]))
+            workspace.load_jobs(made[0], [other])
+        with patch.object(workspace, "_write_index", side_effect=held_up):
+            loader = threading.Thread(target=workspace.load_job, args=(self.ws, self.job_dir)); loader.start()
+            inside.wait(5)
+            again = threading.Thread(target=replaced); again.start()
+            again.join(0.3)                                               # held at the lock, or done before the write
+            go.set(); loader.join(5); again.join(5)
+        self.assertEqual(list(workspace.job_index(made[0])), [new_job])
+
+    def test_a_late_parse_never_fills_an_empty_workspace_made_under_the_old_name(self):
+        parse_job, made = parse.parse_job, []
+
+        def replaced(*args, **kwargs):                                    # the other request, before the cache write
+            job = parse_job(*args, **kwargs)
+            made.append(self._made_again([self.root]))
+            return job
+        with patch.object(parse, "parse_job", side_effect=replaced):
+            workspace.load_job(self.ws, self.job_dir)
+        self.assertEqual((workspace.job_index(made[0]), made[0].n_cached), ({}, 0))
+
+    def test_late_counts_never_reach_a_workspace_made_under_the_old_name(self):
+        new = self._made_again([tempfile.mkdtemp()])
+        workspace.store_counts(new, "new", {"runs": 1, "checks": 0})
+        workspace.store_counts(self.ws, "old", {"runs": 2, "checks": 0})
+        workspace.store_counts(self.ws, None, None)
+        self.assertEqual(workspace.stored_counts(new, "new"), {"runs": 1, "checks": 0})
+
+    def test_a_late_counts_clear_leaves_nothing_of_a_deleted_workspace(self):
+        stale, rmtree = workspace.load(self.home, self.ws.name), shutil.rmtree
+
+        def slow(path, ignore_errors=False):                              # the folder emptied, not yet removed
+            for name in os.listdir(path):
+                p = os.path.join(path, name)
+                rmtree(p) if os.path.isdir(p) else os.remove(p)
+            late = threading.Thread(target=workspace.store_counts, args=(stale, None, None)); late.start()
+            late.join(0.3)                                                # held at the lock, or done before the removal
+            try:
+                os.rmdir(path)
+            except OSError:
+                pass
+            slow.late = late
+        with patch.object(shutil, "rmtree", side_effect=slow):
+            self.assertTrue(workspace.delete(self.home, self.ws.name))
+        slow.late.join(5)
+        self.assertFalse(os.path.lexists(self.ws.dir))
+
+    def test_a_late_prune_leaves_a_workspace_made_under_the_old_name(self):
+        workspace.load_jobs(self.ws, [self.root])
+        away = os.path.join(tempfile.mkdtemp(), "job-a"); os.rename(self.job_dir, away)
+        find, made = parse.find_job_dirs, []
+
+        def replaced(roots):                                              # the other request, after this discovery
+            found = find(roots)
+            if not made:
+                made.append(None)
+                made[0] = self._made_again([self.root])
+                os.rename(away, self.job_dir)
+                workspace.load_jobs(made[0], [self.root])
+            return found
+        with patch.object(parse, "find_job_dirs", side_effect=replaced):
+            workspace.load_jobs(self.ws, [self.root])
+        self.assertEqual((list(workspace.job_index(made[0])), made[0].n_cached), ([self.job_dir], 1))
+
+    def test_a_late_refresh_leaves_a_workspace_made_under_the_old_name(self):
+        workspace.load_jobs(self.ws, [self.root])
+        inside, go, locked, made = threading.Event(), threading.Event(), workspace.ondisk.locked, []
+
+        @contextlib.contextmanager
+        def held_up(path, *rest):                                         # the refresh, under the index lock
+            with locked(path, *rest):
+                if path.endswith("index.json.lock") and threading.current_thread() is refresh:
+                    inside.set(); go.wait(5)
+                yield
+
+        def replaced():
+            made.append(self._made_again([self.root]))
+            workspace.load_jobs(made[0], [self.root])
+        with patch.object(workspace.ondisk, "locked", side_effect=held_up):
+            refresh = threading.Thread(target=workspace.clear_cache, args=(self.ws,)); refresh.start()
+            inside.wait(5)
+            again = threading.Thread(target=replaced); again.start()
+            again.join(0.3)                                               # held at the lock, or done before the removal
+            go.set(); refresh.join(5); again.join(5)
+        self.assertEqual((list(workspace.job_index(made[0])), made[0].n_cached), ([self.job_dir], 1))
+
+    @unittest.skipIf(os.geteuid() == 0, "root writes in any folder")
+    def test_a_folder_not_ours_to_write_still_opens_its_jobs(self):
+        os.mkdir(self.ws.jobs_dir)
+        os.chmod(self.ws.dir, 0o555); self.addCleanup(os.chmod, self.ws.dir, 0o755)
+        job, from_cache = workspace.load_job(self.ws, self.job_dir)       # the workspaces' lock is beside it
+        self.assertEqual((len(job.trials), from_cache, self.ws.n_cached), (2, False, 1))
+        workspace.clear_cache(self.ws); workspace._DECODED.clear()
+        os.remove(os.path.join(self.home, ".workspaces.lock"))             # and now cannot be made: no cache, the job still read
+        os.chmod(self.home, 0o555); self.addCleanup(os.chmod, self.home, 0o755)
+        job, from_cache = workspace.load_job(self.ws, self.job_dir)
+        self.assertEqual((len(job.trials), from_cache), (2, False))
 
     def test_a_refresh_waits_for_an_index_write_and_leaves_no_entry(self):
         inside, go = threading.Event(), threading.Event()
